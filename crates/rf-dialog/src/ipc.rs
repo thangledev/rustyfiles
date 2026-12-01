@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
-use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT};
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
@@ -83,6 +83,18 @@ fn pump_until(event: HANDLE, timeout: Option<Duration>) -> bool {
     }
 }
 
+/// An overlapped operation on `pipe` that is still pending when its wait is given up (timeout, WM_QUIT): cancelled, then waited
+/// for. Until it completes the kernel may still write `ov` (on the stack) and a read's buffer; returning first let that write land
+/// in freed memory of the app that hosts this DLL. Closing the pipe does not wait for it either.
+fn abandon(pipe: HANDLE, ov: &OVERLAPPED) {
+    unsafe {
+        // (ERROR_NOT_FOUND: it finished meanwhile; the wait below then returns at once)
+        let _ = CancelIoEx(pipe, Some(ov));
+        let mut n = 0u32;
+        let _ = GetOverlappedResult(pipe, ov, &mut n, true);
+    }
+}
+
 /// Overlapped read/write of exactly `buf.len()` bytes, pumping messages meanwhile.
 fn io(pipe: HANDLE, event: HANDLE, buf: &mut [u8], write: bool) -> bool {
     let mut done = 0usize;
@@ -100,6 +112,7 @@ fn io(pipe: HANDLE, event: HANDLE, buf: &mut [u8], write: bool) -> bool {
             Ok(()) => {}
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
                 if !pump_until(event, None) {
+                    abandon(pipe, &ov);
                     return false;
                 }
                 if unsafe { GetOverlappedResult(pipe, &ov, &mut n, false) }.is_err() {
@@ -151,6 +164,7 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
             Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
                 if !pump_until(event.0, Some(CONNECT_TIMEOUT)) {
+                    abandon(pipe.0, &ov);
                     crate::log("pick: rustyfiles didn't connect");
                     return None;
                 }
@@ -174,5 +188,31 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
             return None;
         }
         serde_json::from_slice(&body).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connect that nobody answers, given up: once `abandon` returns the kernel has finished with the OVERLAPPED (its status
+    /// is written: cancelled), so the caller's stack can go.
+    #[test]
+    fn an_abandoned_connect_is_finished_before_its_overlapped_goes() {
+        let name = format!(r"\\.\pipe\rustyfiles-pick-test-{}", unsafe { GetCurrentProcessId() });
+        unsafe {
+            let pipe = Handle(
+                CreateNamedPipeW(&HSTRING::from(name.as_str()), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, None),
+            );
+            assert!(!pipe.0.is_invalid());
+            let event = Handle(CreateEventW(None, true, false, None).unwrap());
+            let mut ov = OVERLAPPED { hEvent: event.0, ..Default::default() };
+            let r = ConnectNamedPipe(pipe.0, Some(&mut ov));
+            assert_eq!(r.unwrap_err().code(), ERROR_IO_PENDING.to_hresult(), "nobody connects: the connect is pending");
+            assert!(!pump_until(event.0, Some(Duration::from_millis(50))), "the wait times out");
+            abandon(pipe.0, &ov);
+            const STATUS_CANCELLED: usize = 0xC000_0120;
+            assert_eq!(std::ptr::read_volatile(&ov.Internal), STATUS_CANCELLED, "the kernel's last write to the OVERLAPPED came before abandon returned");
+        }
     }
 }
